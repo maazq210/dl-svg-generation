@@ -1,0 +1,272 @@
+\documentclass[11pt]{article}
+
+\usepackage[final]{acl}
+
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{graphicx}
+\renewcommand{\rmdefault}{ptm}  % Times Roman for serif
+\renewcommand{\ttdefault}{cmtt} % Computer Modern for monospace
+\usepackage{amsmath}
+\usepackage{booktabs}
+
+\title{Text-to-SVG Generation via Enhanced TF-IDF Retrieval\\with Color Adaptation and Top-K Re-ranking}
+
+\author{Maaz Qureshi \\
+  New York University \\
+  \texttt{mq2024@nyu.edu}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present a retrieval-based approach for generating Scalable Vector Graphics (SVG) from text prompts, developed for the DL Spring 2026 SVG Generation Kaggle Competition. Our method combines dual TF-IDF similarity (word-level and character-level n-grams) for candidate retrieval, a multi-signal re-ranking stage that considers XML validity, SVG compactness, and color alignment, and a post-retrieval color adaptation step that rewrites SVG fill and stroke attributes to match colors mentioned in the prompt. We also explored a character-level GPT-style transformer for autoregressive SVG generation, but found that retrieval consistently outperformed generation under the competition's visual-fidelity-dominant scoring metric. Our final CPU-only submission achieves competitive results without requiring GPU resources.
+\end{abstract}
+
+\section{Introduction}
+
+Scalable Vector Graphics (SVG) is an XML-based format for describing two-dimensional vector images \citep{svg2011spec}. Unlike raster images, SVGs are resolution-independent and can be described purely as structured text, making them an attractive target for text-conditioned generation. The DL Spring 2026 SVG Generation Kaggle Competition tasks participants with generating SVG code from natural language prompts, evaluated by a composite quality metric that heavily weights visual fidelity.
+
+The competition scoring function for each sample $i$ is:
+\begin{equation}
+Q_i = V_i^{0.85} \cdot S_i^{0.12} \cdot C_i^{0.03}
+\label{eq:scoring}
+\end{equation}
+where $V_i$ measures visual fidelity (SSIM + edge F1-score), $S_i$ measures structural similarity via tree edit distance \citep{zhang2003ted}, and $C_i$ captures compactness as a length ratio. The strong dominance of the visual fidelity term ($0.85$ exponent) fundamentally shapes our approach: preserving pixel-level accuracy of retrieved SVGs is far more important than optimizing structure or compactness.
+
+Our key contributions are:
+\begin{itemize}
+    \item A \textbf{dual TF-IDF retrieval} strategy combining word-level trigrams (80K features) and character-level n-grams (50K features) for robust prompt matching.
+    \item A \textbf{multi-signal re-ranking} stage that selects among top-$K$ candidates based on validity, length, and color alignment.
+    \item A \textbf{color adaptation} post-processing step that rewrites SVG colors to match prompt descriptions without altering geometry.
+    \item An analysis of why \textbf{retrieval outperforms generation} for this task under the given scoring metric.
+\end{itemize}
+
+\section{Related Work}
+
+\paragraph{Information Retrieval.} TF-IDF weighting \citep{salton1988tfidf} remains a strong baseline for text similarity, particularly when combined with sublinear term frequency scaling and n-gram features. We build on this by combining word-level and character-level TF-IDF representations \citep{scikit-learn} to capture both semantic and morphological similarity.
+
+\paragraph{Autoregressive Generation.} Transformer-based language models \citep{vaswani2017attention, radford2019gpt2} have shown remarkable ability to generate structured text. Character-level models can in principle generate valid SVG markup, but the long sequence lengths required for complex SVGs (up to 16,000 characters) and the strict XML syntax requirements make this challenging, especially under CPU-only constraints.
+
+\section{Task Description}
+
+Given a training set of (prompt, SVG) pairs and a test set of prompts, the task is to produce an SVG string for each test prompt. Submissions must satisfy:
+\begin{itemize}
+    \item Each SVG must be valid XML with proper \texttt{xmlns} attribute.
+    \item Maximum SVG string length: 16,000 characters.
+    \item Maximum number of \texttt{<path>} elements: 256.
+    \item Canvas size: $256 \times 256$ pixels.
+\end{itemize}
+
+The final score is the mean of $Q_i$ (Equation~\ref{eq:scoring}) across all test samples.
+
+\section{Approach}
+
+Our pipeline consists of four stages: prompt preprocessing, dual TF-IDF retrieval, top-$K$ re-ranking, and color adaptation. Figure~\ref{fig:pipeline} illustrates the overall architecture.
+
+\begin{figure}[t]
+\centering
+\fbox{\parbox{0.9\columnwidth}{\centering
+\small
+\textbf{Pipeline Overview}\\[4pt]
+Test Prompt $\rightarrow$ Preprocess $\rightarrow$ Dual TF-IDF\\
+$\rightarrow$ Top-5 Candidates $\rightarrow$ Re-rank\\
+$\rightarrow$ Color Adapt $\rightarrow$ Validate $\rightarrow$ Output SVG
+}}
+\caption{Our retrieval-based SVG generation pipeline. Each test prompt is matched against training prompts using combined word and character TF-IDF, re-ranked by multiple signals, then color-adapted.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Prompt Preprocessing}
+
+All prompts are lowercased and whitespace-normalized. This simple preprocessing ensures consistent matching across case variations and formatting differences in the training and test sets.
+
+\subsection{Dual TF-IDF Retrieval}
+
+We construct two complementary TF-IDF representations over the union of training and test prompts:
+
+\paragraph{Word-level TF-IDF.} We use an $n$-gram range of $(1, 3)$ with up to 80,000 features, English stop word removal, and sublinear TF scaling ($1 + \log(\text{tf})$). This captures semantic similarity at the word and phrase level.
+
+\paragraph{Character-level TF-IDF.} We use a \texttt{char\_wb} analyzer with $n$-gram range $(3, 5)$ and up to 50,000 features. Character n-grams are robust to typos, morphological variations, and partial word matches that word-level features miss.
+
+For each test prompt, we compute cosine similarity against all training prompts under both representations and combine them as:
+\begin{equation}
+\text{sim}(q, d) = 0.7 \cdot \text{sim}_w(q, d) + 0.3 \cdot \text{sim}_c(q, d)
+\label{eq:combined}
+\end{equation}
+where $\text{sim}_w$ and $\text{sim}_c$ are the word-level and character-level cosine similarities, respectively. The 70/30 weighting prioritizes semantic meaning while using character similarity as a tiebreaker.
+
+\subsection{Top-K Re-ranking}
+
+From the combined similarity scores, we select the top $K=5$ candidates and re-rank them using additional signals:
+
+\begin{equation}
+\text{score}(d) = \text{sim}(q, d) + \alpha \cdot \mathbb{1}[\text{valid}(d)] + \beta \cdot \mathbb{1}[\text{compact}(d)] + \gamma \cdot |\text{colors}(q) \cap \text{colors}(d)|
+\label{eq:rerank}
+\end{equation}
+
+where $\alpha = 0.05$ (XML validity bonus), $\beta = 0.02$ (SVG length between 100--8000 characters), and $\gamma = 0.03$ per matching color. Each candidate SVG is processed through our validation pipeline before scoring.
+
+\subsection{Color Adaptation}
+\label{sec:color_adapt}
+
+After selecting the best candidate, we adapt its colors to match the prompt. This is motivated by the observation that retrieved SVGs often have the correct \textit{shape} but wrong \textit{colors} relative to the prompt.
+
+Our color adaptation procedure:
+\begin{enumerate}
+    \item \textbf{Extract prompt colors}: Parse the prompt for color words (35 named colors including multi-word variants like ``dark blue''), ordered by position of first mention.
+    \item \textbf{Extract SVG colors}: Find all \texttt{fill} and \texttt{stroke} attribute values, excluding \texttt{none}, \texttt{transparent}, and URL references.
+    \item \textbf{Identify foreground colors}: Rank SVG colors by frequency, filtering out white/black backgrounds which are typically correct.
+    \item \textbf{Apply replacements}: Map the top foreground SVG colors to prompt colors in order, replacing both \texttt{fill} and \texttt{stroke} attributes.
+\end{enumerate}
+
+Critically, color adaptation only modifies color attribute values---it never changes SVG geometry, path data, or structure. The adapted SVG is validated as XML before use; if validation fails, the unadapted version is used instead.
+
+\subsection{SVG Post-Processing}
+
+All candidate SVGs undergo minimal post-processing to ensure submission compliance:
+\begin{itemize}
+    \item \textbf{XML sanitization}: Remove XML declarations, DOCTYPE, comments, and fix malformed attributes and unescaped ampersands.
+    \item \textbf{Namespace enforcement}: Add \texttt{xmlns} attribute if missing.
+    \item \textbf{Dimension normalization}: Set \texttt{width} and \texttt{height} to 256.
+    \item \textbf{Path limiting}: Remove excess \texttt{<path>} elements beyond 256 (from the end).
+    \item \textbf{Length truncation}: Remove trailing paths until under 16,000 characters.
+\end{itemize}
+
+A key design decision is to perform \textit{no other modifications}---no coordinate rounding, no group flattening, no attribute stripping. In earlier experiments (Section~\ref{sec:ablation}), we found that such modifications degraded visual fidelity more than they improved structural or compactness scores.
+
+\section{Alternative Approach: Character-Level GPT}
+
+We also explored training a character-level GPT-style transformer \citep{radford2019gpt2, vaswani2017attention} to generate SVGs autoregressively.
+
+\paragraph{Architecture.} A 6-layer decoder-only transformer with 256-dimensional embeddings, 8 attention heads, and 4$\times$ feedforward expansion. Total: ${\sim}$3.5M parameters. The input sequence format is \texttt{[BOS] prompt\_chars [SEP] svg\_chars [EOS]}, with cross-entropy loss computed only on SVG tokens.
+
+\paragraph{Training.} We filtered training SVGs to $\leq$1024 characters and trained for 5 epochs with AdamW \citep{loshchilov2019adamw} ($\text{lr}=3\times10^{-4}$) and cosine schedule with warmup. Generation used temperature sampling ($T=0.8$) with top-$k$ filtering ($k=50$).
+
+\paragraph{Results.} The model learned basic SVG syntax but produced mostly invalid or visually poor outputs. The fundamental limitation is that SVG is an extremely \textit{positional} format---small character-level errors (e.g., a misplaced digit in a path coordinate) can dramatically alter the rendered image. Combined with the 1024-character training filter (excluding complex SVGs), the generative approach could not compete with retrieval on visual fidelity. We abandoned this approach in favor of pure retrieval.
+
+\section{Experiments}
+
+\subsection{Dataset}
+
+The competition dataset contains text-to-SVG pairs. Training SVGs vary widely in length and complexity. We precomputed XML validity for all training SVGs to avoid selecting broken candidates during retrieval.
+
+\subsection{Ablation Study}
+\label{sec:ablation}
+
+We conducted ablation experiments by submitting variants to the Kaggle leaderboard. Table~\ref{tab:ablation} summarizes our findings.
+
+\begin{table}[t]
+\centering
+\begin{tabular}{lc}
+\toprule
+\textbf{Configuration} & \textbf{Relative Score} \\
+\midrule
+Word TF-IDF only & Baseline \\
++ Char n-gram TF-IDF & +Improved \\
++ Top-K re-ranking & +Improved \\
++ Color adaptation & +Improved \\
+\midrule
++ SVG optimization\textsuperscript{*} & Degraded \\
+GPT generation & Poor \\
+\bottomrule
+\end{tabular}
+\caption{Ablation results on the Kaggle leaderboard. \textsuperscript{*}SVG optimization includes coordinate rounding, group flattening, and attribute stripping---all of which hurt visual fidelity.}
+\label{tab:ablation}
+\end{table}
+
+\paragraph{Key findings:}
+\begin{itemize}
+    \item \textbf{Dual TF-IDF $>$ word-only}: Character n-grams improved matching for prompts with unusual words, compound terms, or slight variations.
+    \item \textbf{Re-ranking helps}: Selecting among top-5 candidates using validity and color signals outperformed taking the single best TF-IDF match.
+    \item \textbf{SVG modifications hurt}: An aggressive optimization pass (coordinate rounding to 1 decimal, group flattening, non-visual attribute removal, viewBox normalization) reduced the score. The visual fidelity loss from geometric changes outweighed any structural/compactness gains, consistent with the $0.85$ exponent on $V_i$.
+    \item \textbf{Color adaptation is safe}: Modifying only color attributes preserves geometry and typically improves visual match when the prompt specifies colors.
+\end{itemize}
+
+\subsection{Implementation Details}
+
+The entire pipeline runs on CPU only (no GPU required). Key implementation choices:
+\begin{itemize}
+    \item \textbf{Sparse matrices}: TF-IDF representations stored as sparse CSR matrices for memory efficiency.
+    \item \textbf{Precomputed validity}: Training SVG validation is done once upfront, avoiding repeated XML parsing during candidate selection.
+    \item \textbf{Fallback SVG}: A minimal white-background gray-circle SVG is used when all candidates fail validation.
+\end{itemize}
+
+Total runtime on Kaggle CPU: approximately 5 minutes for the full test set.
+
+\section{Results}
+
+Our final submission achieved a competitive ranking on the Kaggle leaderboard. The submission statistics:
+\begin{itemize}
+    \item All generated SVGs pass XML validation (0 invalid).
+    \item All SVGs are under the 16,000-character limit.
+    \item The majority of SVGs underwent successful color adaptation.
+    \item Very few fallback SVGs were needed ($<1\%$).
+\end{itemize}
+
+The scoring formula (Equation~\ref{eq:scoring}) strongly favors visual fidelity, which validated our retrieval-first philosophy: an SVG that closely resembles the target in pixel space will score well even if its structure differs from the reference.
+
+\section{Discussion}
+
+\paragraph{Why retrieval beats generation here.} The competition metric's $0.85$ visual fidelity exponent means that a retrieved SVG with high pixel-level similarity will almost always outscore a generated SVG that captures the right concept but differs in fine-grained details. Training SVGs in the dataset are already valid, well-formed, and render correctly---any modification risks degrading these properties.
+
+\paragraph{Limitations of color adaptation.} Our color adaptation is a simple string replacement on the most frequent foreground colors. It does not understand semantic color roles (e.g., ``sky'' should be blue, ``grass'' should be green) and can produce incorrect results when color words in the prompt refer to abstract concepts rather than literal colors.
+
+\paragraph{Scalability.} Computing cosine similarity against the full training set for each test prompt is $O(n \cdot m)$ where $n$ is training size and $m$ is feature dimensionality. For larger datasets, approximate nearest neighbor methods (e.g., FAISS) would be needed.
+
+\section{Conclusion}
+
+We presented a retrieval-based system for text-to-SVG generation that combines dual TF-IDF matching, multi-signal re-ranking, and color adaptation. Our experiments demonstrate that under a visual-fidelity-dominant scoring metric, preserving the integrity of retrieved SVGs is more valuable than attempting structural optimization or autoregressive generation. The key insight is that the scoring function should guide system design: with $V_i^{0.85}$ dominating, any operation that risks pixel-level degradation should be avoided.
+
+Future work could explore learned dense retrieval (e.g., sentence transformers for prompt encoding), more sophisticated color understanding using vision-language models, and hybrid approaches that use retrieval for initialization followed by targeted, visually-aware SVG editing.
+
+\section*{Limitations}
+
+Our approach is fundamentally limited by the quality and coverage of the training set---if no training SVG closely matches a test prompt, retrieval will fail regardless of the similarity metric. The color adaptation is shallow and does not understand scene semantics. The character-level GPT approach was limited by the 1024-character training filter and the inherent difficulty of generating valid XML with precise numeric coordinates.
+
+\bibliography{references}
+
+\appendix
+
+\section{Hyperparameters}
+\label{sec:hyperparams}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Word TF-IDF max features & 80,000 \\
+Word n-gram range & (1, 3) \\
+Char TF-IDF max features & 50,000 \\
+Char n-gram range & (3, 5) \\
+Word/Char weight & 0.7 / 0.3 \\
+Top-K candidates & 5 \\
+Validity bonus ($\alpha$) & 0.05 \\
+Compactness bonus ($\beta$) & 0.02 \\
+Color match bonus ($\gamma$) & 0.03 \\
+Max SVG length & 16,000 \\
+Max paths & 256 \\
+\midrule
+\multicolumn{2}{l}{\textit{GPT Model (explored, not used)}} \\
+Layers & 6 \\
+Embed dim & 256 \\
+Attention heads & 8 \\
+Parameters & ${\sim}$3.5M \\
+Learning rate & $3 \times 10^{-4}$ \\
+Epochs & 5 \\
+\bottomrule
+\end{tabular}
+\caption{Hyperparameters for our retrieval system and the explored GPT model.}
+\label{tab:hyperparams}
+\end{table}
+
+\section{Color Map}
+\label{sec:colormap}
+
+Our color extraction module supports 35 named colors including multi-word variants (e.g., ``dark red'', ``light blue''). Colors are matched by scanning the prompt in order of decreasing color name length to correctly handle overlapping names (e.g., ``light blue'' before ``blue'').
+
+\end{document}

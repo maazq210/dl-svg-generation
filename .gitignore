@@ -1,0 +1,26 @@
+# Data files
+dl-spring-2026-svg-generation/
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# LaTeX build artifacts
+acl-style-files/*.aux
+acl-style-files/*.log
+acl-style-files/*.bbl
+acl-style-files/*.blg
+acl-style-files/*.out
+acl-style-files/*.fls
+acl-style-files/*.fdb_latexmk
+acl-style-files/*.synctex.gz
+acl-style-files/missfont.log
+acl-style-files/mfput.log
+
+# OS
+.DS_Store
+
+# Notebook checkpoints
+.ipynb_checkpoints/
